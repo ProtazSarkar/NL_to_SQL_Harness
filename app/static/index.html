@@ -1,0 +1,336 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>NL-to-SQL Harness</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%234f8cff'/%3E%3Ctext x='50%25' y='55%25' text-anchor='middle' fill='white' font-family='monospace' font-weight='700' font-size='22'%3ESQL%3C/text%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-mark">SQL</div>
+      <div>
+        <div class="brand-title">NL-to-SQL Harness</div>
+        <div class="brand-subtitle">Sandbox TDD · Two-Stage HITL · AST Guardrails</div>
+      </div>
+    </div>
+
+    <div class="topbar-meta" id="topbar-meta">
+      <span class="pill" id="badge-llm">LLM: —</span>
+      <span class="pill" id="badge-sandbox">Sandbox: —</span>
+      <span class="pill hidden" id="badge-policy">read_only</span>
+      <span class="pill pill-conn hidden" id="badge-conn"></span>
+      <button class="btn btn-ghost hidden" id="btn-open-policy" type="button">Policy</button>
+      <button class="btn btn-danger hidden" id="btn-disconnect" type="button">Disconnect</button>
+    </div>
+  </header>
+
+  <main class="shell">
+    <!-- Toast / Alert Bar -->
+    <div class="alert hidden" id="global-alert" role="alert">
+      <span id="global-alert-text"></span>
+      <button class="alert-close" id="global-alert-close" type="button" aria-label="Dismiss">×</button>
+    </div>
+
+    <!-- Connect Screen -->
+    <section class="connect-wrap" id="connect-view">
+      <div class="card connect-card">
+        <h1>Connect a PostgreSQL Database</h1>
+        <p class="muted">
+          Your database URL is encrypted in memory (Fernet), bound strictly to this ephemeral session,
+          and never written to disk or logged.
+        </p>
+
+        <div class="grid-2 mt-md">
+          <label class="field">
+            <span>SSL Mode</span>
+            <select id="sslmode-select">
+              <option value="require">require (Recommended)</option>
+              <option value="verify-full">verify-full</option>
+              <option value="prefer">prefer</option>
+              <option value="disable">disable (Local dev only)</option>
+            </select>
+          </label>
+
+          <label class="field">
+            <span>Initial Operation Policy</span>
+            <select id="policy-mode-select">
+              <option value="read_only">read_only (Default — SELECT only)</option>
+              <option value="safe_write">safe_write (Gated INSERT/UPDATE/DELETE)</option>
+            </select>
+          </label>
+        </div>
+
+        <!-- Option 1: One-click Demo / Default .env DB -->
+        <div class="demo-connect-box hidden" id="default-db-box">
+          <div class="row-between wrap gap-sm">
+            <div>
+              <div class="demo-connect-title">Quick Start — Demo / Default Database</div>
+              <div class="muted small mono" id="default-db-hint"></div>
+            </div>
+            <button class="btn btn-success btn-lg" id="btn-connect-default" type="button">
+              Connect Demo / Default DB
+            </button>
+          </div>
+        </div>
+
+        <div class="or-divider hidden" id="connect-or-divider"><span>OR CONNECT ANOTHER DATABASE</span></div>
+
+        <!-- Option 2: Custom DB URL -->
+        <form id="connect-form" class="stack-md">
+          <label class="field">
+            <span>Custom PostgreSQL URL</span>
+            <div class="input-row">
+              <input
+                id="db-url-input"
+                type="password"
+                autocomplete="off"
+                spellcheck="false"
+                placeholder="postgresql://harness_ro:password@db.example.com:5432/shop_demo"
+                required
+              />
+              <button class="btn btn-ghost" id="btn-toggle-dsn" type="button">Show</button>
+            </div>
+          </label>
+
+          <div class="tip-box">
+            <strong>Security tip:</strong> Use a least-privilege <code>read_only</code> DB role for analytics.
+            DDL (<code>CREATE</code>, <code>ALTER</code>, <code>DROP</code>, <code>TRUNCATE</code>) is always blocked,
+            and writes always require Gate 1 test approval + sandbox pass + Gate 2 confirmation.
+          </div>
+
+          <button class="btn btn-primary btn-lg" id="btn-connect" type="submit">Connect Custom URL &amp; Introspect Schema</button>
+        </form>
+      </div>
+    </section>
+
+    <!-- Workspace View -->
+    <section class="workspace hidden" id="workspace-view">
+      <aside class="sidebar">
+        <div class="sidebar-header">
+          <h2>Schema</h2>
+          <button class="btn btn-ghost btn-xs" id="btn-refresh-schema" type="button">Refresh</button>
+        </div>
+        <input
+          id="schema-search"
+          type="search"
+          class="sidebar-search"
+          placeholder="Filter tables or columns..."
+        />
+        <div class="schema-tree" id="schema-tree"></div>
+
+        <div class="sidebar-section">
+          <h3>Registered Tools</h3>
+          <div class="tools-list" id="tools-list"></div>
+        </div>
+      </aside>
+
+      <div class="main-panel">
+        <nav class="tabs" role="tablist">
+          <button class="tab active" data-tab="sandbox" type="button">Sandbox TDD Flow</button>
+          <button class="tab" data-tab="quick" type="button">Quick Read</button>
+          <button class="tab" data-tab="history" type="button">Audit History</button>
+        </nav>
+
+        <!-- Sandbox TDD Tab -->
+        <div class="tab-pane" id="pane-sandbox">
+          <div class="stepper" id="stepper">
+            <div class="step active" data-step="1"><span class="step-num">1</span> Intent</div>
+            <div class="step" data-step="2"><span class="step-num">2</span> Gate 1: Tests</div>
+            <div class="step" data-step="3"><span class="step-num">3</span> Sandbox Verify</div>
+            <div class="step" data-step="4"><span class="step-num">4</span> Gate 2: Apply</div>
+          </div>
+
+          <!-- Step 1: Intent -->
+          <div class="card">
+            <div class="card-head">
+              <h3>1. Describe What You Want</h3>
+              <span class="pill" id="run-state-pill">new</span>
+            </div>
+            <form id="intent-form" class="stack-sm">
+              <textarea
+                id="intent-input"
+                rows="3"
+                placeholder="e.g. Show all paid orders with customer ID and total amount ordered by ID"
+                required
+              ></textarea>
+              <div class="row-between">
+                <span class="muted small">
+                  LLM designs synthetic test cases first (no production data read). You approve them before trusting any SQL.
+                </span>
+                <button class="btn btn-primary" id="btn-propose-tests" type="submit">Generate Draft Tests</button>
+              </div>
+            </form>
+          </div>
+
+          <!-- Step 2: Gate 1 Tests -->
+          <div class="card hidden" id="tests-card">
+            <div class="card-head">
+              <h3>2. Gate 1 — Review &amp; Approve Synthetic Test Cases</h3>
+              <span class="pill" id="suite-hash-pill">draft</span>
+            </div>
+            <div id="tests-warnings" class="warn-list"></div>
+            <div id="test-cases-list" class="stack-sm"></div>
+            <div class="row-between gap-sm wrap mt-sm">
+              <div class="row gap-sm">
+                <button class="btn btn-ghost" id="btn-add-case" type="button">+ Add Case</button>
+                <button class="btn btn-ghost" id="btn-save-tests" type="button">Save Edits</button>
+              </div>
+              <button class="btn btn-primary" id="btn-approve-tests" type="button">Approve Test Cases (Gate 1)</button>
+            </div>
+          </div>
+
+          <!-- Step 3: Sandbox Verify -->
+          <div class="card hidden" id="verify-card">
+            <div class="card-head">
+              <h3>3. Generate SQL &amp; Verify in Isolated Sandbox</h3>
+              <div class="row gap-sm">
+                <span class="pill" id="attempts-pill">attempts: 0</span>
+                <button class="btn btn-primary" id="btn-verify-run" type="button">Generate SQL &amp; Run Sandbox</button>
+              </div>
+            </div>
+
+            <div id="verify-output" class="stack-sm hidden">
+              <div class="sql-box">
+                <div class="sql-box-head">
+                  <span class="pill" id="sql-op-pill">SELECT</span>
+                  <span class="mono small muted" id="sql-hash-label"></span>
+                  <button class="btn btn-ghost btn-xs" id="btn-copy-sql" type="button">Copy</button>
+                </div>
+                <pre class="sql-code" id="candidate-sql"></pre>
+              </div>
+
+              <div id="sql-explanation" class="muted small"></div>
+              <div id="guardrail-box" class="error-box hidden"></div>
+              <div id="sandbox-warnings" class="warn-list"></div>
+              <div id="sandbox-scorecard" class="stack-sm"></div>
+            </div>
+          </div>
+
+          <!-- Step 4: Gate 2 Apply -->
+          <div class="card hidden" id="apply-card">
+            <div class="card-head">
+              <h3>4. Gate 2 — Apply Verified SQL to Main Database</h3>
+              <span class="pill" id="approval-ttl-pill">pending</span>
+            </div>
+
+            <div id="explain-box" class="info-box hidden"></div>
+            <div id="write-preview-box" class="stack-sm hidden"></div>
+
+            <div class="row-between wrap gap-sm" id="gate2-actions">
+              <span class="muted small">
+                Executes the exact SHA-256-locked SQL bound to your approved test suite and live policy version.
+              </span>
+              <div class="row gap-sm">
+                <button class="btn btn-danger" id="btn-reject-run" type="button">Reject</button>
+                <button class="btn btn-success" id="btn-apply-main" type="button">Approve &amp; Execute on Main DB</button>
+              </div>
+            </div>
+
+            <div id="main-results-container" class="hidden stack-sm mt-sm"></div>
+          </div>
+        </div>
+
+        <!-- Quick Read Tab -->
+        <div class="tab-pane hidden" id="pane-quick">
+          <div class="card">
+            <div class="card-head">
+              <h3>Quick Read-Only Query</h3>
+              <span class="pill">read_only enforced</span>
+            </div>
+            <form id="quick-form" class="stack-sm">
+              <textarea
+                id="quick-input"
+                rows="3"
+                placeholder="Ask a quick read-only question (writes are always blocked here)..."
+                required
+              ></textarea>
+              <div class="row-between">
+                <label class="checkbox-label">
+                  <input id="quick-dry-run" type="checkbox" />
+                  <span>Dry-run only (SQL + EXPLAIN, do not fetch rows)</span>
+                </label>
+                <button class="btn btn-primary" id="btn-quick-run" type="submit">Run Query</button>
+              </div>
+            </form>
+            <div id="quick-output" class="stack-sm mt-md hidden"></div>
+          </div>
+        </div>
+
+        <!-- History Tab -->
+        <div class="tab-pane hidden" id="pane-history">
+          <div class="card">
+            <div class="card-head">
+              <h3>Session Audit Trail</h3>
+              <button class="btn btn-ghost btn-xs" id="btn-refresh-history" type="button">Refresh</button>
+            </div>
+            <div id="history-container" class="table-wrap"></div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Policy Modal -->
+  <div class="modal-backdrop hidden" id="policy-modal">
+    <div class="card modal-card">
+      <div class="card-head">
+        <h3>Connection Operation Policy</h3>
+        <button class="alert-close" id="btn-close-policy" type="button" aria-label="Close">×</button>
+      </div>
+      <p class="muted small">
+        Updating policy increments <code>policy.version</code> and invalidates pending approvals until re-verified.
+      </p>
+      <form id="policy-form" class="stack-sm mt-sm">
+        <label class="field">
+          <span>Mode</span>
+          <select id="pol-mode">
+            <option value="read_only">read_only (SELECT / WITH / EXPLAIN)</option>
+            <option value="safe_write">safe_write (+ gated INSERT / UPDATE / DELETE)</option>
+          </select>
+        </label>
+        <div class="grid-2">
+          <label class="field">
+            <span>Max Returned Rows (1–5000)</span>
+            <input id="pol-max-rows" type="number" min="1" max="5000" />
+          </label>
+          <label class="field">
+            <span>Max Affected Rows (Write Guard)</span>
+            <input id="pol-max-affected" type="number" min="1" max="100000" />
+          </label>
+        </div>
+        <div class="grid-2">
+          <label class="field">
+            <span>Statement Timeout (ms)</span>
+            <input id="pol-timeout" type="number" min="500" max="60000" />
+          </label>
+          <label class="field">
+            <span>Blocked Tables (comma-separated)</span>
+            <input id="pol-blocked-tables" type="text" placeholder="audit_secrets, billing_raw" />
+          </label>
+        </div>
+        <label class="field">
+          <span>Blocked Columns (comma-separated, e.g. <code>customers.password_hash</code>)</span>
+          <input id="pol-blocked-cols" type="text" placeholder="password_hash, ssn" />
+        </label>
+        <label class="field">
+          <span>Masked Columns (redacted in output)</span>
+          <input id="pol-masked-cols" type="text" placeholder="email" />
+        </label>
+        <label class="field">
+          <span>Allowed Tables (optional allowlist, blank = all non-blocked)</span>
+          <input id="pol-allowed-tables" type="text" placeholder="orders, customers, products" />
+        </label>
+        <div class="row-between mt-sm">
+          <span class="muted small" id="pol-version-label">version: 1</span>
+          <button class="btn btn-primary" type="submit">Save Policy</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <script type="module" src="/static/app.js"></script>
+</body>
+</html>
