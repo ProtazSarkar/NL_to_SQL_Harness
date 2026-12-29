@@ -10,7 +10,13 @@ from sqlalchemy import create_engine
 from sqlalchemy.engine import Engine
 from sqlalchemy.pool import QueuePool
 
-from app.adapters.base import DatabaseExecutionError, ExplainPlan, QueryResult, WritePreview
+from app.adapters.base import (
+    DatabaseExecutionError,
+    ExplainPlan,
+    QueryResult,
+    TableBrowseResult,
+    WritePreview,
+)
 from app.logging_config import get_logger
 from app.policies.models import OperationPolicy
 from app.schema.models import ColumnInfo, ForeignKeyInfo, SchemaGraph, TableInfo
@@ -72,7 +78,7 @@ class PostgresAdapter:
 
     def __init__(self, resolved: ResolvedDSN, *, pool_size: int = 3, max_overflow: int = 2) -> None:
         self._resolved = resolved
-        self._driver_name, self._driver, _ = load_pg_driver()
+        self._driver_name, self._driver, self._pg_sql = load_pg_driver()
         connect_kwargs = SSRFGuard.pin_connection_params(resolved)
 
         def _creator() -> Any:
@@ -350,6 +356,71 @@ class PostgresAdapter:
             truncated=truncated,
             duration_ms=duration_ms,
             operation="SELECT",
+        )
+
+    def browse_table_rows(
+        self,
+        schema_name: str,
+        table_name: str,
+        columns: list[str],
+        *,
+        limit: int,
+        offset: int,
+        order_by: str | None,
+        order_dir: str,
+        policy: OperationPolicy,
+    ) -> TableBrowseResult:
+        """Read-only paginated table preview using Identifier quoting and bound limit/offset."""
+        pg_sql = self._pg_sql
+        started = time.perf_counter()
+        stmt_ms = int(policy.statement_timeout_ms)
+        lock_ms = int(policy.lock_timeout_ms)
+        safe_dir = "DESC" if order_dir.lower() == "desc" else "ASC"
+
+        col_list = pg_sql.SQL(", ").join(pg_sql.Identifier(c) for c in columns)
+        table_ref = pg_sql.SQL("{}.{}").format(
+            pg_sql.Identifier(schema_name),
+            pg_sql.Identifier(table_name),
+        )
+        query = pg_sql.SQL("SELECT {} FROM {}").format(col_list, table_ref)
+        if order_by:
+            query = pg_sql.SQL("{} ORDER BY {} {}").format(
+                query,
+                pg_sql.Identifier(order_by),
+                pg_sql.SQL(safe_dir),
+            )
+        query = pg_sql.SQL("{} LIMIT %s OFFSET %s").format(query)
+        count_query = pg_sql.SQL("SELECT COUNT(*) FROM {}").format(table_ref)
+
+        try:
+            with self._engine.connect() as conn:
+                raw_conn = conn.connection.driver_connection
+                with raw_conn.cursor() as cur:
+                    cur.execute("SET TRANSACTION READ ONLY")
+                    cur.execute(f"SET LOCAL statement_timeout = '{stmt_ms}ms'")
+                    cur.execute(f"SET LOCAL lock_timeout = '{lock_ms}ms'")
+                    cur.execute(count_query)
+                    count_row = cur.fetchone()
+                    total_count = int(count_row[0]) if count_row and count_row[0] is not None else None
+                    cur.execute(query, (int(limit), int(offset)))
+                    out_cols = [d[0] for d in (cur.description or [])]
+                    rows = [tuple(r) for r in cur.fetchall()]
+                raw_conn.rollback()
+        except Exception as exc:
+            code = _extract_pgcode(exc)
+            safe_err = sanitize_error(exc)
+            _logger.error("Table browse failed table=%s.%s code=%s error=%s", schema_name, table_name, code, safe_err)
+            raise DatabaseExecutionError(
+                safe_err,
+                error_code=code,
+                recoverable=code not in _NON_RECOVERABLE_SQLSTATES,
+            ) from exc
+
+        return TableBrowseResult(
+            columns=out_cols,
+            rows=rows,
+            total_count=total_count,
+            duration_ms=round((time.perf_counter() - started) * 1000.0, 2),
         )
 
     def preview_write(self, sql: str, policy: OperationPolicy) -> WritePreview:

@@ -6,7 +6,7 @@ import socket
 
 from fastapi.testclient import TestClient
 
-from app.adapters.base import ExplainPlan, QueryResult, WritePreview
+from app.adapters.base import ExplainPlan, QueryResult, TableBrowseResult, WritePreview
 from app.api.deps import AppContainer
 from app.config import Settings
 from app.main import create_app
@@ -34,6 +34,7 @@ def _demo_schema() -> SchemaGraph:
                     ColumnInfo(name="id", data_type="integer", is_primary_key=True),
                     ColumnInfo(name="full_name", data_type="varchar(120)"),
                     ColumnInfo(name="email", data_type="varchar(160)"),
+                    ColumnInfo(name="password_hash", data_type="text"),
                     ColumnInfo(name="is_active", data_type="boolean"),
                 ],
             ),
@@ -50,6 +51,21 @@ class _StubAdapter:
         return ExplainPlan(raw_plan=[], total_cost=10.0, plan_rows=1, node_type="Index Scan")
     def execute_read(self, sql: str, policy: OperationPolicy):
         return QueryResult(columns=["id", "customer_id", "status", "total_amount"], rows=[(1, 10, "paid", 100.0)], row_count=1, duration_ms=0.9)
+    def browse_table_rows(
+        self,
+        schema_name: str,
+        table_name: str,
+        columns: list[str],
+        *,
+        limit: int,
+        offset: int,
+        order_by: str | None,
+        order_dir: str,
+        policy: OperationPolicy,
+    ):
+        sample = {"id": 1, "full_name": "Asha", "email": "asha@example.com", "password_hash": "secret", "is_active": True}
+        row = tuple(sample.get(c) for c in columns)
+        return TableBrowseResult(columns=columns, rows=[row], total_count=1, duration_ms=1.1)
     def preview_write(self, sql: str, policy: OperationPolicy):
         return WritePreview(explain_plan=self.explain(sql, policy), estimated_affected_rows=1)
     def execute_write(self, sql: str, policy: OperationPolicy):
@@ -155,6 +171,22 @@ def test_full_api_hitl_flow_and_session_isolation():
     assert hist.status_code == 200
     assert len(hist.json()["events"]) >= 3
     assert "supersecret" not in hist.text
+
+    # Live DB table browser respects blocked_columns, masked_columns, and invalid order_by
+    client_a.patch(
+        f"/api/connections/{conn_id}/policy",
+        json={"blocked_columns": ["customers.password_hash"], "masked_columns": ["email"]},
+    )
+    browse = client_a.get(f"/api/connections/{conn_id}/tables/customers/rows?limit=25&offset=0&order_by=id&order_dir=asc")
+    assert browse.status_code == 200
+    bdata = browse.json()
+    assert "password_hash" not in bdata["columns"]
+    assert "password_hash" in bdata["blocked_columns_omitted"]
+    assert bdata["masked_columns"] == ["email"]
+    email_idx = bdata["columns"].index("email")
+    assert bdata["rows"][0][email_idx] == "***MASKED***"
+    assert client_a.get(f"/api/connections/{conn_id}/tables/customers/rows?order_by=password_hash").status_code == 400
+    assert client_a.get(f"/api/connections/{conn_id}/tables/does_not_exist/rows").status_code == 404
 
     # Tool invocation works
     t_res = client_a.post(f"/api/connections/{conn_id}/tools/list_tables", json={"args": {}})

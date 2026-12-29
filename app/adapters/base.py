@@ -5,6 +5,7 @@ from app.adapters import (
     DatabaseExecutionError,
     ExplainPlan,
     QueryResult,
+    TableBrowseResult,
     WritePreview,
 )
 
@@ -13,5 +14,6 @@ __all__ = [
     "DatabaseExecutionError",
     "ExplainPlan",
     "QueryResult",
+    "TableBrowseResult",
     "WritePreview",
 ]

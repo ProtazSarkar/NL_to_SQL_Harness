@@ -54,6 +54,16 @@ class WritePreview:
     caveats: list[str] = field(default_factory=list)
 
 
+@dataclass
+class TableBrowseResult:
+    """Paginated read-only preview of rows from one table."""
+
+    columns: list[str] = field(default_factory=list)
+    rows: list[tuple[Any, ...]] = field(default_factory=list)
+    total_count: int | None = None
+    duration_ms: float = 0.0
+
+
 class DatabaseAdapter(Protocol):
     """Extensible interface implemented per database engine (Postgres first)."""
 
@@ -66,6 +76,19 @@ class DatabaseAdapter(Protocol):
     def explain(self, sql: str, policy: OperationPolicy) -> ExplainPlan: ...
 
     def execute_read(self, sql: str, policy: OperationPolicy) -> QueryResult: ...
+
+    def browse_table_rows(
+        self,
+        schema_name: str,
+        table_name: str,
+        columns: list[str],
+        *,
+        limit: int,
+        offset: int,
+        order_by: str | None,
+        order_dir: str,
+        policy: OperationPolicy,
+    ) -> TableBrowseResult: ...
 
     def preview_write(self, sql: str, policy: OperationPolicy) -> WritePreview: ...
 

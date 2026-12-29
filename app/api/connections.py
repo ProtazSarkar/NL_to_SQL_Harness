@@ -4,13 +4,15 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from pydantic import BaseModel, Field
 
 from app.adapters.base import DatabaseExecutionError
 from app.api.deps import get_container, extract_session_token, require_session
 from app.connections.manager import ConnectionLimitError, ConnectionNotFoundError
+from app.pipeline.output_guard import OutputGuard
 from app.policies.models import OperationPolicy, PolicyUpdate
+from app.schema.linker import _is_column_blocked
 from app.security.session import SessionInfo
 from app.security.ssrf import SSRFValidationError
 
@@ -156,6 +158,116 @@ def get_schema(
     except DatabaseExecutionError as exc:
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
     return schema.model_dump()
+
+
+@router.get("/{connection_id}/tables/{table_name}/rows")
+def browse_table_rows(
+    connection_id: str,
+    table_name: str,
+    request: Request,
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+    order_by: str | None = Query(default=None),
+    order_dir: Literal["asc", "desc"] = Query(default="asc"),
+    session: SessionInfo = Depends(require_session),
+) -> dict[str, Any]:
+    """Safely browse paginated rows for the right-side Live DB Viewer."""
+    container = get_container(request)
+    try:
+        ctx = container.connections.get_context(session.session_id, connection_id)
+        schema = container.connections.get_schema(session.session_id, connection_id)
+    except ConnectionNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except DatabaseExecutionError as exc:
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
+
+    table = schema.find_table(table_name)
+    if table is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Table '{table_name}' not found.",
+        )
+
+    blocked_tables = {t.lower() for t in ctx.policy.blocked_tables}
+    allowed_tables = (
+        {t.lower() for t in ctx.policy.allowed_tables}
+        if ctx.policy.allowed_tables is not None
+        else None
+    )
+    tl = table.name.lower()
+    ql = table.qualified_name.lower()
+    if tl in blocked_tables or ql in blocked_tables:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"Table '{table.name}' is blocked by operation policy.",
+        )
+    if allowed_tables is not None and tl not in allowed_tables and ql not in allowed_tables:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"Table '{table.name}' is not in policy allowed_tables.",
+        )
+
+    visible_cols: list[str] = []
+    omitted_cols: list[str] = []
+    for col in table.columns:
+        if _is_column_blocked(table, col.name, ctx.policy.blocked_columns):
+            omitted_cols.append(col.name)
+        else:
+            visible_cols.append(col.name)
+
+    if not visible_cols:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"All columns in '{table.name}' are blocked by operation policy.",
+        )
+
+    canonical_order_by: str | None = None
+    if order_by:
+        lookup = {c.lower(): c for c in visible_cols}
+        canonical_order_by = lookup.get(order_by.strip().lower())
+        if canonical_order_by is None:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Cannot sort by '{order_by}': column not found or blocked by policy.",
+            )
+
+    try:
+        raw = ctx.adapter.browse_table_rows(
+            table.schema_name,
+            table.name,
+            visible_cols,
+            limit=limit,
+            offset=offset,
+            order_by=canonical_order_by,
+            order_dir=order_dir,
+            policy=ctx.policy,
+        )
+    except DatabaseExecutionError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+    guard = OutputGuard(max_bytes=container.settings.max_response_bytes)
+    serialized = guard.serialize_rows(
+        raw.columns,
+        raw.rows,
+        truncated=False,
+        masked_columns=ctx.policy.masked_columns,
+    )
+    return {
+        "schema": table.schema_name,
+        "table": table.name,
+        "columns": serialized.columns,
+        "rows": serialized.rows,
+        "row_count": serialized.row_count,
+        "total_count": raw.total_count,
+        "limit": limit,
+        "offset": offset,
+        "order_by": canonical_order_by,
+        "order_dir": order_dir,
+        "duration_ms": raw.duration_ms,
+        "truncated": serialized.truncated,
+        "masked_columns": serialized.masked_columns,
+        "blocked_columns_omitted": omitted_cols,
+    }
 
 
 @router.get("/{connection_id}/policy")
