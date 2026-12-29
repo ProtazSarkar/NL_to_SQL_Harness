@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import importlib.util
+import os
 import sys
 import threading
 import time
@@ -95,8 +96,17 @@ def _print_banner(host: str, port: int) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Start the NL-to-SQL Harness server.")
-    parser.add_argument("--host", default=None, help="Bind host (defaults to APP_HOST in .env).")
-    parser.add_argument("--port", type=int, default=None, help="Bind port (defaults to APP_PORT in .env).")
+    parser.add_argument(
+        "--host",
+        default=None,
+        help="Bind host (defaults to 0.0.0.0 on Render/when PORT is set, else APP_HOST).",
+    )
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=None,
+        help="Bind port (defaults to PORT env var, else APP_PORT).",
+    )
     parser.add_argument("--reload", action="store_true", help="Enable auto-reload for development.")
     parser.add_argument("--no-browser", action="store_true", help="Do not open the browser automatically.")
     args = parser.parse_args()
@@ -105,11 +115,27 @@ def main() -> None:
     settings = get_settings()
     _check_environment(settings.llm_provider)
 
-    host = args.host or settings.app_host
-    port = args.port or settings.app_port
+    env_port = os.getenv("PORT", "").strip()
+    is_cloud = bool(os.getenv("RENDER") or env_port)
+
+    if args.port is not None:
+        port = args.port
+    elif env_port:
+        try:
+            port = int(env_port)
+        except ValueError as exc:
+            raise SystemExit(f"Invalid PORT environment variable: {env_port!r}") from exc
+    else:
+        port = settings.app_port
+
+    host = args.host or (
+        "0.0.0.0"
+        if os.getenv("RENDER") or (env_port and not os.getenv("APP_HOST"))
+        else settings.app_host
+    )
     _print_banner(host, port)
 
-    if not args.no_browser:
+    if not args.no_browser and not is_cloud and host != "0.0.0.0":
         _open_browser_later(f"http://{host}:{port}")
 
     import uvicorn
